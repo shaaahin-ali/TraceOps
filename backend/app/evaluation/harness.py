@@ -28,7 +28,7 @@ from typing import Any
 import structlog
 
 from app.evaluation.metrics import evaluate_single, compute_aggregate_metrics
-from app.workflows.investigation_graph import investigation_graph
+from app.workflows.investigation_graph import run_investigation
 from app.workflows.state import InvestigationState
 
 logger = structlog.get_logger(__name__)
@@ -152,7 +152,7 @@ class EvaluationHarness:
         )
 
         start = datetime.now(timezone.utc)
-        final_state = await investigation_graph.ainvoke(initial_state)
+        final_state = await run_investigation(initial_state)
         duration = (datetime.now(timezone.utc) - start).total_seconds()
 
         result = evaluate_single(final_state, gt, incident_def, duration_seconds=duration)

@@ -76,6 +76,49 @@ export interface Incident {
   incident_time: string | null;
   created_at: string;
   confidence_score: number | null;
+  final_report?: string | null;
+}
+
+export interface LogCluster {
+  cluster_id: number;
+  template: string;
+  count: number;
+  level: string;
+  levels: Record<string, number>;
+  first_seen: string | null;
+  last_seen: string | null;
+  sample: string;
+}
+
+export interface LogClusterResult {
+  total_lines: number;
+  cluster_count: number;
+  compression_ratio: number;
+  clusters: LogCluster[];
+}
+
+export interface SimulationScenario {
+  key: string;
+  name: string;
+  summary: string;
+  service: string;
+  severity: IncidentSeverity;
+}
+
+export interface Repository {
+  service: string;
+  url: string | null;
+  path: string;
+  full_name: string | null;
+  source: "remote" | "local" | "builtin";
+  added_at: string | null;
+  last_synced: string | null;
+  healthy: boolean;
+  head_sha?: string;
+  head_message?: string;
+  head_time?: string;
+  commit_count?: number;
+  error?: string;
 }
 
 export interface Hypothesis {

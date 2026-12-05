@@ -41,6 +41,20 @@ from app.core.config import get_settings
 settings = get_settings()
 
 
+def _str_enum(enum_cls: type[PyEnum]) -> Enum:
+    """
+    Store enums as plain VARCHAR holding the enum *value*, matching the
+    migrations (no native Postgres ENUM types are created).
+    """
+    return Enum(
+        enum_cls,
+        native_enum=False,
+        create_constraint=False,
+        length=64,
+        values_callable=lambda e: [m.value for m in e],
+    )
+
+
 # ── Enumerations ─────────────────────────────────────────────
 
 
@@ -139,7 +153,7 @@ class User(Base):
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     email: Mapped[str] = mapped_column(String(255), unique=True, nullable=False, index=True)
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
-    role: Mapped[UserRole] = mapped_column(Enum(UserRole), default=UserRole.USER)
+    role: Mapped[UserRole] = mapped_column(_str_enum(UserRole), default=UserRole.USER)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
@@ -158,8 +172,8 @@ class Incident(Base):
     title: Mapped[str] = mapped_column(String(500), nullable=False)
     description: Mapped[str] = mapped_column(Text, nullable=False)
     service: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
-    severity: Mapped[IncidentSeverity] = mapped_column(Enum(IncidentSeverity), default=IncidentSeverity.MEDIUM)
-    status: Mapped[IncidentStatus] = mapped_column(Enum(IncidentStatus), default=IncidentStatus.OPEN, index=True)
+    severity: Mapped[IncidentSeverity] = mapped_column(_str_enum(IncidentSeverity), default=IncidentSeverity.MEDIUM)
+    status: Mapped[IncidentStatus] = mapped_column(_str_enum(IncidentStatus), default=IncidentStatus.OPEN, index=True)
     incident_time: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_by: Mapped[str | None] = mapped_column(String, ForeignKey("users.id"))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
@@ -189,7 +203,7 @@ class Document(Base):
 
     id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
     name: Mapped[str] = mapped_column(String(500), nullable=False)
-    document_type: Mapped[DocumentType] = mapped_column(Enum(DocumentType))
+    document_type: Mapped[DocumentType] = mapped_column(_str_enum(DocumentType))
     service: Mapped[str | None] = mapped_column(String(255), index=True)
     version: Mapped[str | None] = mapped_column(String(50))
     file_path: Mapped[str | None] = mapped_column(String(1000))
@@ -286,7 +300,7 @@ class Hypothesis(Base):
     incident_id: Mapped[str] = mapped_column(String, ForeignKey("incidents.id", ondelete="CASCADE"), index=True)
     hypothesis_id: Mapped[str] = mapped_column(String(10))  # H1, H2, H3
     description: Mapped[str] = mapped_column(Text, nullable=False)
-    status: Mapped[HypothesisStatus] = mapped_column(Enum(HypothesisStatus), default=HypothesisStatus.PENDING)
+    status: Mapped[HypothesisStatus] = mapped_column(_str_enum(HypothesisStatus), default=HypothesisStatus.PENDING)
     confidence_score: Mapped[float | None] = mapped_column(Float)
     rank: Mapped[int | None] = mapped_column(Integer)
     missing_evidence: Mapped[list | None] = mapped_column(JSON)
@@ -311,7 +325,7 @@ class Evidence(Base):
     id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
     incident_id: Mapped[str] = mapped_column(String, ForeignKey("incidents.id", ondelete="CASCADE"), index=True)
     hypothesis_id: Mapped[str | None] = mapped_column(String, ForeignKey("hypotheses.id", ondelete="SET NULL"))
-    source_type: Mapped[EvidenceSourceType] = mapped_column(Enum(EvidenceSourceType))
+    source_type: Mapped[EvidenceSourceType] = mapped_column(_str_enum(EvidenceSourceType))
     source_id: Mapped[str | None] = mapped_column(String(255))  # e.g. commit SHA, log ID
     content: Mapped[str] = mapped_column(Text, nullable=False)
     evidence_timestamp: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -336,8 +350,8 @@ class Recommendation(Base):
     incident_id: Mapped[str] = mapped_column(String, ForeignKey("incidents.id", ondelete="CASCADE"), index=True)
     action: Mapped[str] = mapped_column(Text, nullable=False)
     reason: Mapped[str] = mapped_column(Text, nullable=False)
-    risk_level: Mapped[RiskLevel] = mapped_column(Enum(RiskLevel), nullable=False)
-    status: Mapped[RecommendationStatus] = mapped_column(Enum(RecommendationStatus), default=RecommendationStatus.PENDING)
+    risk_level: Mapped[RiskLevel] = mapped_column(_str_enum(RiskLevel), nullable=False)
+    status: Mapped[RecommendationStatus] = mapped_column(_str_enum(RecommendationStatus), default=RecommendationStatus.PENDING)
     expected_outcome: Mapped[str | None] = mapped_column(Text)
     potential_impact: Mapped[str | None] = mapped_column(Text)
     rollback_strategy: Mapped[str | None] = mapped_column(Text)
@@ -360,7 +374,7 @@ class InvestigationEvent(Base):
     id: Mapped[str] = mapped_column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
     incident_id: Mapped[str] = mapped_column(String, ForeignKey("incidents.id", ondelete="CASCADE"), index=True)
     agent_node: Mapped[str | None] = mapped_column(String(100))   # which LangGraph node
-    event_type: Mapped[InvestigationEventType] = mapped_column(Enum(InvestigationEventType))
+    event_type: Mapped[InvestigationEventType] = mapped_column(_str_enum(InvestigationEventType))
     tool_name: Mapped[str | None] = mapped_column(String(100))
     tool_input: Mapped[dict | None] = mapped_column(JSON)
     tool_output: Mapped[dict | None] = mapped_column(JSON)

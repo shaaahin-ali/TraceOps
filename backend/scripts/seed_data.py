@@ -51,10 +51,10 @@ DATABASE_URL = settings.database_url
 # INC-004: Sep 9, 2026 — External service
 # INC-005: Sep 10, 2026 — Auth regression
 
-def dt(day: int, hour: int, minute: int = 0, second: int = 0) -> str:
-    """Create a UTC ISO timestamp for September 2026."""
+def dt(day: int, hour: int, minute: int = 0, second: int = 0) -> datetime:
+    """Create a UTC timestamp for September 2026."""
     d = datetime(2026, 9, day, hour, minute, second, tzinfo=timezone.utc)
-    return d.isoformat()
+    return d  # asyncpg needs datetime objects, not ISO strings
 
 
 async def seed(db: AsyncSession):
@@ -62,8 +62,8 @@ async def seed(db: AsyncSession):
 
     # ── Users ─────────────────────────────────────────────────
     print("  👤 Creating users...")
-    from passlib.context import CryptContext
-    pwd = CryptContext(schemes=["bcrypt"], deprecated="auto")
+    # Same hashing as app/api/auth.py (passlib 1.7 is incompatible with bcrypt>=4.1)
+    from app.api.auth import pwd_context as pwd
 
     users = [
         {"id": "user-admin-001", "name": "Admin User", "email": "admin@roottrace.dev",
@@ -123,7 +123,7 @@ async def seed(db: AsyncSession):
     for d in deployments:
         await db.execute(text("""
             INSERT INTO deployments (id, service, version, commit_sha, status, deployed_at, deployed_by, deployment_metadata)
-            VALUES (:id, :service, :version, :commit_sha, :status, :deployed_at, :deployed_by, :deployment_metadata::jsonb)
+            VALUES (:id, :service, :version, :commit_sha, :status, :deployed_at, :deployed_by, CAST(:deployment_metadata AS json))
             ON CONFLICT (id) DO NOTHING
         """), d)
     print(f"  ✓ {len(deployments)} deployment records created")
@@ -246,7 +246,7 @@ async def seed(db: AsyncSession):
     for log in logs:
         await db.execute(text("""
             INSERT INTO logs (id, service, timestamp, level, message, request_id, log_metadata)
-            VALUES (:id, :service, :timestamp, :level, :message, :request_id, :log_metadata::jsonb)
+            VALUES (:id, :service, :timestamp, :level, :message, :request_id, CAST(:log_metadata AS json))
             ON CONFLICT (id) DO NOTHING
         """), log)
     print(f"  ✓ {len(logs)} log entries created")
@@ -293,7 +293,7 @@ async def seed(db: AsyncSession):
     for m in metrics:
         await db.execute(text("""
             INSERT INTO metrics (id, service, metric_name, timestamp, value, metric_metadata)
-            VALUES (:id, :service, :metric_name, :timestamp, :value, :metric_metadata::jsonb)
+            VALUES (:id, :service, :metric_name, :timestamp, :value, CAST(:metric_metadata AS json))
             ON CONFLICT (id) DO NOTHING
         """), m)
     print(f"  ✓ {len(metrics)} metric data points created")

@@ -42,14 +42,14 @@ class BaseEmbeddingProvider(ABC):
 
 class GeminiEmbeddingProvider(BaseEmbeddingProvider):
     """
-    Google Gemini text-embedding-004.
-    Dimension: 768
+    Google Gemini embeddings (gemini-embedding-001 by default).
+    Dimension: 768 (requested explicitly so it matches the pgvector column)
     Max tokens: 2048
     """
 
     def __init__(self):
         genai.configure(api_key=settings.gemini_api_key)
-        self._model = settings.embedding_model  # text-embedding-004
+        self._model = settings.embedding_model
 
     async def embed(self, text: str) -> list[float]:
         """Embed a single text asynchronously."""
@@ -61,6 +61,7 @@ class GeminiEmbeddingProvider(BaseEmbeddingProvider):
                 model=f"models/{self._model}",
                 content=text,
                 task_type="retrieval_document",
+                output_dimensionality=settings.embedding_dimension,
             )
         )
         return result["embedding"]

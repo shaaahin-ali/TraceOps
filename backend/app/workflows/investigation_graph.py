@@ -336,7 +336,8 @@ async def collect_evidence(state: InvestigationState) -> dict:
         except Exception as e:
             errors.append(f"search_deployments failed: {e}")
 
-    # ── 2. Log Search — All Levels ───────────────────────────
+    # ── 2. Log Search — All Levels, clustered with Drain ─────
+    # Raw lines are mostly repetition; templates + counts carry the signal
     if can_call():
         tools_called.append("search_logs")
         tool_call_count += 1
@@ -345,18 +346,20 @@ async def collect_evidence(state: InvestigationState) -> dict:
                 "service": service,
                 "start_time": start,
                 "end_time": end,
-                "limit": 50,
+                "limit": 200,
             })
-            if log_result.get("success") and log_result.get("logs"):
-                for i, log in enumerate(log_result["logs"][:20]):  # Cap at 20
+            if log_result.get("success") and log_result.get("clusters"):
+                for cluster in log_result["clusters"][:10]:
+                    is_error = cluster["level"] in ("ERROR", "CRITICAL", "FATAL")
                     evidence_items.append(EvidenceItem(
-                        id=f"EV-LOG-{i:04d}",
+                        id=f"EV-LOGC-{cluster['cluster_id']:03d}",
                         source_type="log",
-                        source_id=log.get("id"),
-                        content=f"[{log['level']}] {log['timestamp']}: {log['message']} "
-                                f"metadata={log.get('metadata', {})}",
-                        timestamp=log["timestamp"],
-                        relevance=0.7 if log["level"] == "ERROR" else 0.4,
+                        source_id=f"log-pattern-{cluster['cluster_id']}",
+                        content=f"[{cluster['level']}] pattern seen {cluster['count']}x "
+                                f"({cluster['first_seen']} → {cluster['last_seen']}): {cluster['template']} "
+                                f"| example: {cluster['sample'][:200]}",
+                        timestamp=cluster["first_seen"],
+                        relevance=0.8 if is_error else 0.6 if cluster["level"] == "WARN" else 0.3,
                         supports=[],
                         contradicts=[],
                     ))
@@ -633,6 +636,28 @@ confidence_score (0-100), reasoning (string).
 # NODE: Hypothesis Tester
 # ══════════════════════════════════════════════════════════════
 
+_CODE_CHANGE_KEYWORDS = [
+    "database", "db", "connection", "pool", "sql", "query",
+    "memory", "leak", "oom", "cache", "heap",
+    "timeout", "retry", "config", "deploy", "commit", "code change", "regression",
+]
+
+_FILE_KEYWORDS = {
+    ("database", "db", "connection", "pool", "sql", "query"): ["database", "config", "db", "connection", "repository"],
+    ("memory", "leak", "oom", "cache", "heap"): ["cache", "memory", "store", "config"],
+    ("timeout", "retry", "external", "fraud", "stripe", "gateway"): ["client", "service", "fraud", "gateway", "http", "config"],
+}
+
+
+def _keywords_for(description: str) -> list[str]:
+    """File-name keywords worth inspecting for a hypothesis description."""
+    keywords: list[str] = []
+    for triggers, files in _FILE_KEYWORDS.items():
+        if any(t in description for t in triggers):
+            keywords.extend(files)
+    return keywords or ["config"]
+
+
 async def test_hypotheses(state: InvestigationState) -> dict:
     """
     For each hypothesis, calls targeted tools to find confirming/disconfirming evidence.
@@ -655,9 +680,9 @@ async def test_hypotheses(state: InvestigationState) -> dict:
             logger.warning("graph.node.test_hypotheses.limit_reached")
             break
 
-        # If hypothesis involves database — get specific DB diff
-        if any(word in hypothesis.description.lower()
-               for word in ["database", "db", "connection", "pool", "sql", "query"]):
+        # If hypothesis points at a code/config change — inspect the deployed diffs
+        desc = hypothesis.description.lower()
+        if any(word in desc for word in _CODE_CHANGE_KEYWORDS):
 
             # Find deployment commits and get their diffs
             deployment_evidence = [e for e in state.collected_evidence if e.source_type == "deployment"]
@@ -669,14 +694,20 @@ async def test_hypotheses(state: InvestigationState) -> dict:
                 sha_match = re.search(r"commit=([0-9a-f]{4,40})", dep_ev.content)
                 if sha_match and tool_count < settings.max_tool_calls:
                     sha = sha_match.group(1)
+                    # Several hypotheses point at the same deploy; fetch each diff once
+                    if any(e.id.startswith(f"EV-DIFF-{sha[:6]}") for e in state.collected_evidence + new_evidence):
+                        continue
                     tool_count += 1
                     try:
-                        diff_result = await get_commit_diff.ainvoke({"commit_sha": sha})
+                        diff_result = await get_commit_diff.ainvoke({"commit_sha": sha, "service": service})
                         if diff_result.get("success"):
+                            file_diffs = diff_result.get("file_diffs", [])
+                            # Prefer files whose names relate to the hypothesis;
+                            # otherwise fall back to every changed file
                             relevant_files = [
-                                d for d in diff_result.get("file_diffs", [])
-                                if any(kw in d["file"] for kw in ["database", "config", "db", "connection"])
-                            ]
+                                d for d in file_diffs
+                                if any(kw in d["file"].lower() for kw in _keywords_for(desc))
+                            ] or file_diffs
                             if relevant_files:
                                 for fd in relevant_files[:2]:
                                     new_evidence.append(EvidenceItem(
@@ -1177,8 +1208,7 @@ async def awaiting_approval(state: InvestigationState) -> dict:
     """
     Pause point for human approval.
     In the async workflow, the graph completes here.
-    The human approves/rejects via the API.
-    The graph is resumed with approval status injected.
+    The human approves/rejects via the API; the report is generated regardless.
     """
     logger.info(
         "graph.node.awaiting_approval",
@@ -1229,7 +1259,9 @@ def build_investigation_graph():
     graph.add_edge("validate_evidence", "rank_root_causes")
     graph.add_edge("generate_remediation", "safety_check")
     graph.add_edge("generate_report", END)
-    graph.add_edge("awaiting_approval", END)  # graph pauses here
+    # The report is written even while approval is pending; the approval itself
+    # happens through the API, not inside the graph.
+    graph.add_edge("awaiting_approval", "generate_report")
 
     # ── Conditional edges ─────────────────────────────────────
     graph.add_conditional_edges(
@@ -1254,3 +1286,14 @@ def build_investigation_graph():
 
 # Compiled graph singleton
 investigation_graph = build_investigation_graph()
+
+
+async def run_investigation(initial_state: InvestigationState) -> InvestigationState:
+    """
+    Run the graph and return a typed state.
+
+    LangGraph's ainvoke() returns the final channel values as a plain dict,
+    not the Pydantic state object, so attribute access on it fails.
+    """
+    result = await investigation_graph.ainvoke(initial_state)
+    return result if isinstance(result, InvestigationState) else InvestigationState.model_validate(dict(result))

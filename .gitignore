@@ -54,3 +54,11 @@ logs/
 
 # alembic (versions are committed, __pycache__ is not)
 backend/alembic/versions/__pycache__/
+
+# Mirrored repositories + registry (app/services/repositories.py)
+backend/data/
+
+# Files Claude delivered into this folder (screenshots, backups, helper scripts)
+Claude outputs/
+commit_to_github.bat
+push_to_github.bat

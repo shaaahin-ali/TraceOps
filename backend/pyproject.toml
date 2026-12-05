@@ -10,4 +10,5 @@ log_cli_level = "WARNING"
 filterwarnings = [
     "ignore::DeprecationWarning",
     "ignore::PendingDeprecationWarning",
+    "ignore::FutureWarning",
 ]

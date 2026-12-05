@@ -90,7 +90,12 @@ Login with:
 5. Agent generates 3 hypotheses with scores
 6. Validates H1 (DB pool exhaustion) as SUPPORTED at ~86/100
 7. Recommends rollback — requires human approval
-8. Click Approve → decision recorded (no real action taken)
+8. Click Approve → decision recorded; the revert is simulated
+
+Real reverts are off by default. Setting `ENABLE_REAL_REVERT=true` makes approval run `git revert`
+and, if `GITHUB_TOKEN` is set, push to the registered repository.
+
+New sign-ups get the developer role. Only an admin can grant SRE or admin.
 
 ## Running Evaluations
 

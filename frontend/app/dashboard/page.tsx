@@ -1,301 +1,352 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import {
-  Plus, AlertTriangle, Activity, CheckCircle, Search, Zap,
-  ArrowRight, BarChart2, Clock, LogOut
-} from "lucide-react";
+import { ChevronDown, Plus, Search, Zap } from "lucide-react";
 import { api } from "@/lib/api";
+import { AppShell } from "@/components/AppShell";
+import { SeverityBadge, StatusBadge } from "@/components/Badge";
+import { confidenceColor } from "@/components/ConfidenceBar";
+import { TraceTree } from "@/components/TraceTree";
+import {
+  Button, EmptyState, ErrorBanner, Modal, PageHeader, SkeletonRows, StatCard, timeAgo,
+} from "@/components/ui";
+import type { Incident, SimulationScenario } from "@/types";
 
-function SeverityBadge({ severity }: { severity: string }) {
-  const cls = severity === "CRITICAL" ? "badge-critical" : severity === "HIGH" ? "badge-high"
-    : severity === "MEDIUM" ? "badge-medium" : "badge-low";
-  return <span className={`badge ${cls}`}>{severity}</span>;
-}
+const FILTERS = ["ALL", "OPEN", "INVESTIGATING", "RESOLVED"] as const;
+type Filter = (typeof FILTERS)[number];
 
-function StatusBadge({ status }: { status: string }) {
-  const cls = status === "INVESTIGATING" ? "badge-investigating"
-    : status === "RESOLVED" ? "badge-resolved"
-    : "badge-open";
-  return <span className={`badge ${cls}`}>{status}</span>;
-}
+const SEVERITY_ORDER: Record<string, number> = { CRITICAL: 0, HIGH: 1, MEDIUM: 2, LOW: 3 };
 
-export default function Dashboard() {
-  const router = useRouter();
-  const [incidents, setIncidents] = useState<any[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [creating, setCreating] = useState(false);
-  const [showCreate, setShowCreate] = useState(false);
-  const [form, setForm] = useState({
-    title: "", description: "", service: "payment-api",
-    severity: "HIGH", incident_time: ""
-  });
-  const [user, setUser] = useState<any>(null);
+// ── Simulate outage menu ──────────────────────────────────────
+
+function SimulateMenu({ onSimulated }: { onSimulated: (inc: Incident) => void }) {
+  const [open, setOpen] = useState(false);
+  const [scenarios, setScenarios] = useState<SimulationScenario[]>([]);
+  const [running, setRunning] = useState<string | null>(null);
+  const [error, setError] = useState("");
+  const ref = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    const u = localStorage.getItem("rt_user");
-    if (u) setUser(JSON.parse(u));
-    loadIncidents();
+    if (!open || scenarios.length) return;
+    api.getScenarios().then(setScenarios).catch((e) => setError(e.message));
+  }, [open, scenarios.length]);
+
+  useEffect(() => {
+    const close = (e: MouseEvent) => ref.current && !ref.current.contains(e.target as Node) && setOpen(false);
+    document.addEventListener("mousedown", close);
+    return () => document.removeEventListener("mousedown", close);
   }, []);
 
-  async function loadIncidents() {
+  const options: { key: string; name: string; summary: string; severity?: string }[] = scenarios.length
+    ? [...scenarios, { key: "random", name: "Random scenario", summary: "Pick one of the above at random." }]
+    : [];
+
+  async function run(key: string) {
+    setRunning(key);
+    setError("");
     try {
-      const data = await api.getIncidents();
-      setIncidents(data);
-    } catch (e) {
-      router.push("/login");
-    } finally {
-      setLoading(false);
+      onSimulated(await api.simulate(key));
+    } catch (e: any) {
+      setError(e.message);
+      setRunning(null);
     }
   }
 
-  async function handleCreate(e: React.FormEvent) {
+  return (
+    <div className="relative" ref={ref}>
+      <Button className="shrink-0" icon={<Zap className="h-4 w-4" />} onClick={() => setOpen((o) => !o)} aria-expanded={open} aria-haspopup="menu">
+        Simulate outage <ChevronDown className="h-3.5 w-3.5 text-fg-3" />
+      </Button>
+      {open && (
+        <div
+          role="menu"
+          className="card animate-fade-up absolute right-0 z-40 mt-2 w-[min(20rem,calc(100vw-2rem))] p-1.5"
+          style={{ boxShadow: "var(--shadow)" }}
+        >
+          <div className="px-2.5 pb-1.5 pt-1 text-xs text-fg-3">
+            Injects a realistic deploy, logs and metrics, then starts an investigation.
+          </div>
+          {error && <div className="px-2.5 py-2 text-xs" style={{ color: "var(--danger)" }}>{error}</div>}
+          {!scenarios.length && !error && <div className="px-2.5 py-3 text-xs text-fg-3">Loading scenarios…</div>}
+          {options.map((s) => (
+            <button
+              key={s.key}
+              role="menuitem"
+              disabled={!!running}
+              onClick={() => run(s.key)}
+              className="flex w-full items-start gap-3 rounded-sm px-2.5 py-2 text-left transition-colors hover:bg-surface-3 disabled:opacity-60"
+            >
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-2 text-sm font-medium text-fg">
+                  {s.name}
+                  {running === s.key && <span className="spinner" style={{ color: "var(--accent)" }} />}
+                </div>
+                <div className="mt-0.5 text-xs text-fg-2">{s.summary}</div>
+              </div>
+              {s.severity && <SeverityBadge severity={s.severity} />}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ── New incident form ─────────────────────────────────────────
+
+function NewIncidentModal({ open, onClose, onCreated }: {
+  open: boolean; onClose: () => void; onCreated: (inc: Incident) => void;
+}) {
+  const [form, setForm] = useState({ title: "", description: "", service: "payment-api", severity: "HIGH", incident_time: "" });
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const set = (k: keyof typeof form) => (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) =>
+    setForm((f) => ({ ...f, [k]: e.target.value }));
+
+  async function submit(e: React.FormEvent) {
     e.preventDefault();
-    setCreating(true);
+    setSaving(true);
+    setError("");
     try {
       const inc = await api.createIncident({
         ...form,
-        incident_time: form.incident_time || new Date().toISOString(),
-      });
+        incident_time: form.incident_time ? new Date(form.incident_time).toISOString() : new Date().toISOString(),
+      } as Partial<Incident>);
       await api.startInvestigation(inc.id);
-      router.push(`/investigation/${inc.id}`);
+      onCreated(inc);
     } catch (err: any) {
-      alert(err.message);
-    } finally {
-      setCreating(false);
+      setError(err.message);
+      setSaving(false);
     }
   }
 
-  function handleLogout() {
-    localStorage.clear();
-    router.push("/login");
-  }
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      title="Open an investigation"
+      width={560}
+      footer={
+        <>
+          <Button variant="ghost" onClick={onClose} disabled={saving}>Cancel</Button>
+          <Button variant="primary" type="submit" form="new-incident" loading={saving}>Start investigation</Button>
+        </>
+      }
+    >
+      {error && <ErrorBanner message={error} />}
+      <form id="new-incident" onSubmit={submit} className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+        <div className="sm:col-span-2">
+          <label className="label" htmlFor="f-title">Title</label>
+          <input id="f-title" className="input" required value={form.title} onChange={set("title")}
+            placeholder="Checkout latency above 600ms since 10:20 UTC" />
+        </div>
+        <div className="sm:col-span-2">
+          <label className="label" htmlFor="f-desc">What are you seeing?</label>
+          <textarea id="f-desc" className="input" rows={4} required value={form.description} onChange={set("description")}
+            placeholder="Symptoms, when they started, anything that changed recently." />
+        </div>
+        <div>
+          <label className="label" htmlFor="f-service">Service</label>
+          <input id="f-service" className="input code" required value={form.service} onChange={set("service")}
+            pattern="[a-z0-9][a-z0-9._\-]*" title="Lowercase service name, e.g. payment-api" />
+        </div>
+        <div>
+          <label className="label" htmlFor="f-sev">Severity</label>
+          <select id="f-sev" className="input" value={form.severity} onChange={set("severity")}>
+            {["CRITICAL", "HIGH", "MEDIUM", "LOW"].map((s) => <option key={s} value={s}>{s}</option>)}
+          </select>
+        </div>
+        <div className="sm:col-span-2">
+          <label className="label" htmlFor="f-time">Started at (local time, optional)</label>
+          <input id="f-time" type="datetime-local" className="input" value={form.incident_time} onChange={set("incident_time")} />
+        </div>
+      </form>
+    </Modal>
+  );
+}
 
-  // Stats
-  const total = incidents.length;
-  const investigating = incidents.filter(i => i.status === "INVESTIGATING").length;
-  const resolved = incidents.filter(i => i.status === "RESOLVED").length;
-  const highSeverity = incidents.filter(i => ["HIGH", "CRITICAL"].includes(i.severity)).length;
+// ── Page ──────────────────────────────────────────────────────
+
+export default function Dashboard() {
+  const router = useRouter();
+  const [incidents, setIncidents] = useState<Incident[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [filter, setFilter] = useState<Filter>("ALL");
+  const [query, setQuery] = useState("");
+  const [showCreate, setShowCreate] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      setIncidents(await api.getIncidents());
+      setError("");
+    } catch (e: any) {
+      setError(e.message);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => { load(); }, [load]);
+
+  // Keep the list fresh while anything is being investigated
+  const anyActive = incidents.some((i) => i.status === "INVESTIGATING");
+  useEffect(() => {
+    if (!anyActive) return;
+    const t = setInterval(load, 5000);
+    return () => clearInterval(t);
+  }, [anyActive, load]);
+
+  const counts = useMemo(() => ({
+    ALL: incidents.length,
+    OPEN: incidents.filter((i) => i.status === "OPEN").length,
+    INVESTIGATING: incidents.filter((i) => i.status === "INVESTIGATING").length,
+    RESOLVED: incidents.filter((i) => i.status === "RESOLVED" || i.status === "CLOSED").length,
+  }), [incidents]);
+
+  const highSeverity = incidents.filter((i) => ["HIGH", "CRITICAL"].includes(i.severity) && i.status !== "RESOLVED").length;
+  const scored = incidents.filter((i) => i.confidence_score != null);
+  const avgConfidence = scored.length ? scored.reduce((a, i) => a + (i.confidence_score ?? 0), 0) / scored.length : null;
+
+  const visible = incidents
+    .filter((i) => filter === "ALL" || i.status === filter || (filter === "RESOLVED" && i.status === "CLOSED"))
+    .filter((i) => !query || `${i.title} ${i.service}`.toLowerCase().includes(query.toLowerCase()))
+    .sort((a, b) => (SEVERITY_ORDER[a.severity] ?? 9) - (SEVERITY_ORDER[b.severity] ?? 9) ||
+      +new Date(b.created_at) - +new Date(a.created_at));
+
+  const open = (inc: Incident) => router.push(`/investigation/${inc.id}`);
 
   return (
-    <div className="min-h-screen" style={{ background: "var(--bg-primary)" }}>
-      {/* Nav */}
-      <nav className="border-b" style={{ borderColor: "var(--border)", background: "var(--bg-secondary)" }}>
-        <div className="max-w-7xl mx-auto px-6 py-3 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <div className="w-7 h-7 rounded-lg flex items-center justify-center"
-              style={{ background: "rgba(59,130,246,0.2)", border: "1px solid rgba(59,130,246,0.4)" }}>
-              <Zap className="w-3.5 h-3.5 text-blue-400" />
-            </div>
-            <span className="font-bold text-gradient">RootTrace</span>
-            <span className="text-xs ml-2 px-2 py-0.5 rounded font-mono"
-              style={{ background: "rgba(59,130,246,0.1)", color: "var(--accent-blue)", border: "1px solid rgba(59,130,246,0.2)" }}>
-              MVP
-            </span>
-          </div>
-          <div className="flex items-center gap-4">
-            {user && (
-              <span className="text-xs" style={{ color: "var(--text-muted)" }}>
-                {user.name} · <span style={{ color: "var(--accent-blue)" }}>{user.role}</span>
-              </span>
-            )}
-            <button onClick={() => router.push("/evaluation")} className="flex items-center gap-1.5 text-xs transition-colors"
-              style={{ color: "var(--text-muted)" }}
-              onMouseOver={e => (e.currentTarget.style.color = "var(--accent-blue)")}
-              onMouseOut={e => (e.currentTarget.style.color = "var(--text-muted)")}>
-              <BarChart2 className="w-3.5 h-3.5" /> Eval
-            </button>
-            <button onClick={handleLogout} className="flex items-center gap-1.5 text-xs transition-colors"
-              style={{ color: "var(--text-muted)" }}>
-              <LogOut className="w-3.5 h-3.5" /> Logout
-            </button>
-          </div>
-        </div>
-      </nav>
+    <AppShell>
+      <PageHeader
+        title="Incidents"
+        description="Every incident is investigated against deployments, Git history, logs and metrics."
+        actions={
+          <>
+            <SimulateMenu onSimulated={open} />
+            <Button variant="primary" className="shrink-0" icon={<Plus className="h-4 w-4" />} onClick={() => setShowCreate(true)}>
+              New incident
+            </Button>
+          </>
+        }
+      />
 
-      <div className="max-w-7xl mx-auto px-6 py-8">
-        {/* Header */}
-        <div className="flex items-start justify-between mb-8">
-          <div>
-            <h1 className="text-2xl font-bold mb-1" style={{ color: "var(--text-primary)" }}>
-              Incident Dashboard
-            </h1>
-            <p className="text-sm" style={{ color: "var(--text-secondary)" }}>
-              Evidence-driven AI investigation platform
-            </p>
-          </div>
-          <button
-            onClick={() => setShowCreate(!showCreate)}
-            className="flex items-center gap-2 px-4 py-2.5 rounded-xl text-sm font-semibold transition-all"
-            style={{
-              background: "linear-gradient(135deg, #1d4ed8, #3b82f6)",
-              color: "white",
-            }}
-          >
-            <Plus className="w-4 h-4" /> New Investigation
-          </button>
-        </div>
+      {error && <ErrorBanner message={error} onRetry={load} />}
 
-        {/* Stats */}
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-8">
-          {[
-            { label: "Total Incidents", value: total, icon: BarChart2, color: "#3b82f6" },
-            { label: "Investigating", value: investigating, icon: Activity, color: "#f59e0b" },
-            { label: "High Severity", value: highSeverity, icon: AlertTriangle, color: "#ef4444" },
-            { label: "Resolved", value: resolved, icon: CheckCircle, color: "#22c55e" },
-          ].map(({ label, value, icon: Icon, color }) => (
-            <div key={label} className="glass-card p-5">
-              <div className="flex items-center justify-between mb-3">
-                <span className="text-xs font-medium uppercase tracking-wider" style={{ color: "var(--text-muted)" }}>{label}</span>
-                <Icon className="w-4 h-4" style={{ color }} />
-              </div>
-              <div className="text-3xl font-bold" style={{ color }}>{value}</div>
-            </div>
+      <div className="card mb-3 flex flex-col items-center gap-5 overflow-hidden px-4 py-5 sm:px-5 lg:flex-row lg:gap-6 lg:px-6">
+        <div className="max-w-xs text-center lg:text-left">
+          <h2 className="text-lg font-semibold text-fg">From symptom to cause</h2>
+          <p className="mt-1 text-sm text-fg-2">Each investigation tests several branches and keeps the one the evidence supports. This is an example trace.</p>
+        </div>
+        <TraceTree className="w-full max-w-2xl lg:ml-auto" />
+      </div>
+
+      <div className="mb-6 grid grid-cols-2 gap-2.5 sm:gap-3 md:grid-cols-4">
+        <StatCard label="Total incidents" value={loading ? "–" : counts.ALL} />
+        <StatCard label="Under investigation" value={loading ? "–" : counts.INVESTIGATING} tone={counts.INVESTIGATING ? "accent" : "neutral"} />
+        <StatCard label="Open high severity" value={loading ? "–" : highSeverity} tone={highSeverity ? "danger" : "neutral"} />
+        <StatCard
+          label="Avg. root-cause confidence"
+          value={avgConfidence == null ? "–" : `${avgConfidence.toFixed(0)}`}
+          hint={avgConfidence == null ? "No completed investigations" : "out of 100"}
+          tone={avgConfidence == null ? "neutral" : avgConfidence >= 80 ? "success" : "accent"}
+        />
+      </div>
+
+      <div className="mb-3 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="scroll-x -mx-4 gap-1 px-4 sm:mx-0 sm:px-0" role="tablist" aria-label="Filter by status">
+          {FILTERS.map((f) => (
+            <button
+              key={f}
+              role="tab"
+              aria-selected={filter === f}
+              onClick={() => setFilter(f)}
+              className="btn btn-sm"
+              style={{
+                background: filter === f ? "var(--surface-3)" : "transparent",
+                color: filter === f ? "var(--text)" : "var(--text-3)",
+              }}
+            >
+              {f === "ALL" ? "All" : f[0] + f.slice(1).toLowerCase()}
+              <span className="tab-count">{counts[f]}</span>
+            </button>
           ))}
         </div>
-
-        {/* Create Form */}
-        {showCreate && (
-          <div className="glass-card p-6 mb-6 animate-fade-in glow-blue">
-            <h2 className="font-bold mb-4" style={{ color: "var(--text-primary)" }}>
-              🔍 Start New Investigation
-            </h2>
-            <form onSubmit={handleCreate} className="space-y-4">
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div className="md:col-span-2">
-                  <label className="block text-xs font-medium mb-1.5" style={{ color: "var(--text-muted)" }}>Incident Title</label>
-                  <input
-                    value={form.title}
-                    onChange={e => setForm(f => ({ ...f, title: e.target.value }))}
-                    className="w-full px-3 py-2 rounded-lg text-sm outline-none"
-                    style={{ background: "rgba(30,45,74,0.5)", border: "1px solid var(--border)", color: "var(--text-primary)" }}
-                    placeholder="Payment API latency increased 300% after latest deployment"
-                    required
-                  />
-                </div>
-                <div className="md:col-span-2">
-                  <label className="block text-xs font-medium mb-1.5" style={{ color: "var(--text-muted)" }}>Description</label>
-                  <textarea
-                    value={form.description}
-                    onChange={e => setForm(f => ({ ...f, description: e.target.value }))}
-                    className="w-full px-3 py-2 rounded-lg text-sm outline-none resize-none"
-                    style={{ background: "rgba(30,45,74,0.5)", border: "1px solid var(--border)", color: "var(--text-primary)" }}
-                    placeholder="Describe the symptoms, when they started, what changed..."
-                    rows={3}
-                    required
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium mb-1.5" style={{ color: "var(--text-muted)" }}>Service</label>
-                  <select
-                    value={form.service}
-                    onChange={e => setForm(f => ({ ...f, service: e.target.value }))}
-                    className="w-full px-3 py-2 rounded-lg text-sm outline-none"
-                    style={{ background: "rgba(30,45,74,0.5)", border: "1px solid var(--border)", color: "var(--text-primary)" }}
-                  >
-                    <option value="payment-api">payment-api</option>
-                    <option value="fraud-service">fraud-service</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs font-medium mb-1.5" style={{ color: "var(--text-muted)" }}>Severity</label>
-                  <select
-                    value={form.severity}
-                    onChange={e => setForm(f => ({ ...f, severity: e.target.value }))}
-                    className="w-full px-3 py-2 rounded-lg text-sm outline-none"
-                    style={{ background: "rgba(30,45,74,0.5)", border: "1px solid var(--border)", color: "var(--text-primary)" }}
-                  >
-                    {["CRITICAL", "HIGH", "MEDIUM", "LOW"].map(s => (
-                      <option key={s} value={s}>{s}</option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs font-medium mb-1.5" style={{ color: "var(--text-muted)" }}>Incident Time (UTC)</label>
-                  <input
-                    type="datetime-local"
-                    value={form.incident_time}
-                    onChange={e => setForm(f => ({ ...f, incident_time: e.target.value }))}
-                    className="w-full px-3 py-2 rounded-lg text-sm outline-none"
-                    style={{ background: "rgba(30,45,74,0.5)", border: "1px solid var(--border)", color: "var(--text-primary)" }}
-                  />
-                </div>
-              </div>
-              <div className="flex gap-3 pt-2">
-                <button
-                  type="submit"
-                  disabled={creating}
-                  className="flex items-center gap-2 px-6 py-2.5 rounded-xl text-sm font-semibold"
-                  style={{ background: "linear-gradient(135deg, #1d4ed8, #3b82f6)", color: "white" }}
-                >
-                  {creating ? (
-                    <><span className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" /> Starting...</>
-                  ) : (
-                    <><Zap className="w-4 h-4" /> Start Investigation</>
-                  )}
-                </button>
-                <button type="button" onClick={() => setShowCreate(false)}
-                  className="px-4 py-2.5 rounded-xl text-sm" style={{ color: "var(--text-muted)", border: "1px solid var(--border)" }}>
-                  Cancel
-                </button>
-              </div>
-            </form>
-          </div>
-        )}
-
-        {/* Incidents List */}
-        <div>
-          <h2 className="text-sm font-semibold uppercase tracking-wider mb-4" style={{ color: "var(--text-muted)" }}>
-            Recent Incidents
-          </h2>
-          {loading ? (
-            <div className="glass-card p-6 text-center" style={{ color: "var(--text-muted)" }}>Loading...</div>
-          ) : incidents.length === 0 ? (
-            <div className="glass-card p-12 text-center">
-              <Search className="w-8 h-8 mx-auto mb-3" style={{ color: "var(--text-muted)" }} />
-              <p style={{ color: "var(--text-muted)" }}>No incidents yet. Create your first investigation.</p>
-            </div>
-          ) : (
-            <div className="space-y-3">
-              {incidents.map(inc => (
-                <div
-                  key={inc.id}
-                  onClick={() => router.push(`/investigation/${inc.id}`)}
-                  className="glass-card p-5 cursor-pointer transition-all group"
-                >
-                  <div className="flex items-start justify-between">
-                    <div className="flex-1">
-                      <div className="flex items-center gap-2 mb-1.5">
-                        <SeverityBadge severity={inc.severity} />
-                        <StatusBadge status={inc.status} />
-                        <span className="text-xs font-mono" style={{ color: "var(--text-muted)" }}>{inc.service}</span>
-                      </div>
-                      <h3 className="font-medium text-sm mb-1 group-hover:text-blue-400 transition-colors"
-                        style={{ color: "var(--text-primary)" }}>
-                        {inc.title}
-                      </h3>
-                      <div className="flex items-center gap-3 text-xs" style={{ color: "var(--text-muted)" }}>
-                        <span className="flex items-center gap-1">
-                          <Clock className="w-3 h-3" />
-                          {new Date(inc.created_at).toLocaleDateString()}
-                        </span>
-                        {inc.confidence_score && (
-                          <span style={{ color: "#22c55e" }}>
-                            Confidence: {inc.confidence_score.toFixed(0)}/100
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                    <ArrowRight className="w-4 h-4 opacity-0 group-hover:opacity-100 transition-opacity ml-4"
-                      style={{ color: "var(--accent-blue)" }} />
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
+        <div className="relative sm:w-64 sm:shrink-0">
+          <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-fg-3" />
+          <input className="input pl-9" placeholder="Search incidents" value={query}
+            onChange={(e) => setQuery(e.target.value)} aria-label="Search incidents" />
         </div>
       </div>
-    </div>
+
+      {loading ? (
+        <SkeletonRows rows={5} />
+      ) : visible.length === 0 ? (
+        <EmptyState
+          icon={<Search className="h-6 w-6" />}
+          title={incidents.length ? "No incidents match this filter" : "No incidents yet"}
+          description={incidents.length
+            ? "Try a different status or search term."
+            : "Open an incident manually, connect a GitHub webhook, or simulate an outage to see an investigation end to end."}
+          action={!incidents.length && <Button variant="primary" onClick={() => setShowCreate(true)}>New incident</Button>}
+        />
+      ) : (
+        <div className="card overflow-hidden">
+          {/* Desktop table */}
+          <table className="table hidden lg:table">
+            <thead>
+              <tr>
+                <th>Incident</th>
+                <th>Severity</th>
+                <th>Status</th>
+                <th>Confidence</th>
+                <th className="text-right">Opened</th>
+              </tr>
+            </thead>
+            <tbody>
+              {visible.map((inc) => (
+                <tr key={inc.id} className="table-row-link" onClick={() => open(inc)}
+                  onKeyDown={(e) => e.key === "Enter" && open(inc)} tabIndex={0}>
+                  <td className="max-w-md">
+                    <div className="truncate font-medium text-fg">{inc.title}</div>
+                    <div className="code mt-0.5 text-fg-3">{inc.service}</div>
+                  </td>
+                  <td><SeverityBadge severity={inc.severity} /></td>
+                  <td><StatusBadge status={inc.status} /></td>
+                  <td>
+                    {inc.confidence_score != null ? (
+                      <span className="code font-medium" style={{ color: confidenceColor(inc.confidence_score) }}>
+                        {inc.confidence_score.toFixed(0)}/100
+                      </span>
+                    ) : <span className="text-fg-3">—</span>}
+                  </td>
+                  <td className="whitespace-nowrap text-right text-fg-3">{timeAgo(inc.created_at)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+
+          {/* Mobile list */}
+          <ul className="divide-y lg:hidden" style={{ borderColor: "var(--border)" }}>
+            {visible.map((inc) => (
+              <li key={inc.id} style={{ borderColor: "var(--border)" }}>
+                <button className="w-full p-4 text-left table-row-link" onClick={() => open(inc)}>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <SeverityBadge severity={inc.severity} />
+                    <StatusBadge status={inc.status} />
+                    <span className="ml-auto text-xs text-fg-3">{timeAgo(inc.created_at)}</span>
+                  </div>
+                  <div className="mt-2 font-medium text-fg">{inc.title}</div>
+                  <div className="code mt-1 text-fg-3">{inc.service}</div>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      <NewIncidentModal open={showCreate} onClose={() => setShowCreate(false)} onCreated={open} />
+    </AppShell>
   );
 }

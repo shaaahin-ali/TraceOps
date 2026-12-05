@@ -14,6 +14,7 @@ Run:
     pytest tests/integration/test_api_recommendations.py -v
 """
 
+import asyncio
 import uuid
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -23,7 +24,7 @@ import pytest_asyncio
 
 try:
     import httpx
-    from httpx import AsyncClient
+    from httpx import AsyncClient, ASGITransport
     HTTPX_AVAILABLE = True
 except ImportError:
     HTTPX_AVAILABLE = False
@@ -72,13 +73,49 @@ def _make_recommendation(
 @pytest_asyncio.fixture
 async def recommendations_client():
     """Async test client with only the recommendations router mounted."""
-    from fastapi import FastAPI
+    from fastapi import FastAPI, HTTPException
     from app.api import recommendations as recs_router
+    from app.core.database import get_db
+    from app.security.dependencies import get_current_user, require_sre
+    from app.models import UserRole
 
     app = FastAPI()
+
+    async def override_get_db():
+        val = getattr(recs_router, "get_db", None)
+        if val is not None and val is not get_db:
+            session = val.return_value if isinstance(val, (MagicMock, AsyncMock)) else val
+            yield session
+        else:
+            yield AsyncMock()
+
+    async def override_get_current_user():
+        val = getattr(recs_router, "get_current_user", None)
+        if val is not None and val is not get_current_user:
+            if callable(val) and not isinstance(val, (MagicMock, AsyncMock)):
+                res = val()
+                return await res if asyncio.iscoroutine(res) else res
+            return getattr(val, "return_value", val)
+        return _make_user(role="SRE")
+
+    async def override_require_sre():
+        val = getattr(recs_router, "require_sre", None)
+        if val is not None and val is not require_sre:
+            if callable(val) and not isinstance(val, (MagicMock, AsyncMock)):
+                res = val()
+                return await res if asyncio.iscoroutine(res) else res
+            return getattr(val, "return_value", val)
+        user = await override_get_current_user()
+        if user.role not in (UserRole.SRE, UserRole.ADMIN):
+            raise HTTPException(status_code=403, detail="Forbidden")
+        return user
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_current_user] = override_get_current_user
+    app.dependency_overrides[require_sre] = override_require_sre
     app.include_router(recs_router.router, prefix="/api/recommendations", tags=["recs"])
 
-    async with AsyncClient(app=app, base_url="http://test") as ac:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
         yield ac
 
 

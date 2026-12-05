@@ -24,7 +24,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 try:
     import httpx
-    from httpx import AsyncClient
+    from httpx import AsyncClient, ASGITransport
     HTTPX_AVAILABLE = True
 except ImportError:
     HTTPX_AVAILABLE = False
@@ -52,9 +52,20 @@ async def client():
     # Build a minimal test app without the startup lifespan check
     from app.api import auth
     from app.core.config import get_settings
+    from app.core.database import get_db
 
     settings = get_settings()
     test_app = FastAPI()
+
+    async def override_get_db():
+        val = getattr(auth, "get_db", None)
+        if val is not None and val is not get_db:
+            session = val.return_value if isinstance(val, (MagicMock, AsyncMock)) else val
+            yield session
+        else:
+            yield AsyncMock()
+
+    test_app.dependency_overrides[get_db] = override_get_db
     test_app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -63,7 +74,7 @@ async def client():
     )
     test_app.include_router(auth.router, prefix="/api/auth", tags=["auth"])
 
-    async with AsyncClient(app=test_app, base_url="http://test") as ac:
+    async with AsyncClient(transport=ASGITransport(app=test_app), base_url="http://test") as ac:
         yield ac
 
 
@@ -137,16 +148,17 @@ class TestAuthEndpoints:
         mock_session.__aenter__ = AsyncMock(return_value=mock_session)
         mock_session.__aexit__ = AsyncMock(return_value=None)
 
-        # Sending an invalid role — should return 422 or 400
-        response = await client.post(
-            "/api/auth/register",
-            json={
-                "name": "Test User",
-                "email": "test@example.com",
-                "password": "password123",
-                "role": "SUPERADMIN",  # Invalid role
-            },
-        )
+        with patch("app.api.auth.get_db", return_value=mock_session):
+            # Sending an invalid role — should return 422 or 400
+            response = await client.post(
+                "/api/auth/register",
+                json={
+                    "name": "Test User",
+                    "email": "test@example.com",
+                    "password": "password123",
+                    "role": "SUPERADMIN",  # Invalid role
+                },
+            )
         # Either 422 (validation) or 500 (enum error) — should not be 201
         assert response.status_code != 201
 

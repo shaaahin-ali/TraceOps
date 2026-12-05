@@ -1,478 +1,239 @@
 "use client";
 
 /**
- * Approvals Page — /approvals
+ * Approvals Page – /approvals
  * ==============================
- * SRE/ADMIN-only queue of recommendations awaiting human review.
+ * Queue of medium/high-risk recommendations waiting for an SRE decision,
+ * across all incidents. Highest risk first.
  *
- * Features:
- * - Shows all pending recommendations across all incidents
- * - One-click approve / reject with optional reason
- * - Risk-level colour coding (HIGH is red, MEDIUM is yellow, LOW is green)
- * - Role guard: non-SRE users see an access denied message
- * - Refreshes after each decision
+ * Approving records the decision. The backend only runs a real `git revert`
+ * when ENABLE_REAL_REVERT is set; otherwise it is simulated.
  */
 
-import { useState, useEffect } from "react";
-import { useRouter } from "next/navigation";
-import {
-  CheckCircle2,
-  XCircle,
-  AlertTriangle,
-  Shield,
-  ChevronDown,
-  ChevronUp,
-  ArrowLeft,
-  RefreshCw,
-} from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import Link from "next/link";
+import { CheckSquare, GitMerge, RefreshCw, XCircle } from "lucide-react";
 import { api } from "@/lib/api";
 import { useAuth } from "@/hooks/useAuth";
-import { RiskBadge, StatusBadge } from "@/components/Badge";
-import { Navbar } from "@/components/Navbar";
-import type { Recommendation, Incident } from "@/types";
+import { AppShell } from "@/components/AppShell";
+import { RiskBadge, SeverityBadge } from "@/components/Badge";
+import { Button, EmptyState, ErrorBanner, Modal, PageHeader, SkeletonRows } from "@/components/ui";
+import type { Incident, Recommendation } from "@/types";
 
 interface PendingItem {
   recommendation: Recommendation;
-  incident: Incident | null;
+  incident: Incident;
 }
 
-// ── Approve/Reject Modal ───────────────────────────────────────
-
-function ActionModal({
-  rec,
-  action,
-  onConfirm,
-  onCancel,
-  loading,
-}: {
-  rec: Recommendation;
-  action: "approve" | "reject";
-  onConfirm: (reason: string) => void;
-  onCancel: () => void;
-  loading: boolean;
-}) {
-  const [reason, setReason] = useState("");
-  const isApprove = action === "approve";
-
-  return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      style={{ background: "rgba(0,0,0,0.7)" }}
-    >
-      <div
-        className="glass-card p-6 w-full max-w-md animate-fade-in"
-        style={{ border: `1px solid ${isApprove ? "rgba(34,197,94,0.3)" : "rgba(239,68,68,0.3)"}` }}
-      >
-        <div className="flex items-center gap-3 mb-4">
-          {isApprove ? (
-            <CheckCircle2 className="w-5 h-5" style={{ color: "#4ade80" }} />
-          ) : (
-            <XCircle className="w-5 h-5" style={{ color: "#f87171" }} />
-          )}
-          <h2 className="font-bold text-lg" style={{ color: "var(--text-primary)" }}>
-            {isApprove ? "Approve Recommendation" : "Reject Recommendation"}
-          </h2>
-        </div>
-
-        <p className="text-sm mb-4" style={{ color: "var(--text-secondary)" }}>
-          <strong style={{ color: "var(--text-primary)" }}>{rec.action}</strong>
-        </p>
-
-        <textarea
-          value={reason}
-          onChange={(e) => setReason(e.target.value)}
-          placeholder={isApprove ? "Reason for approval (optional)" : "Reason for rejection (optional)"}
-          className="w-full p-3 rounded-lg text-sm resize-none"
-          rows={3}
-          style={{
-            background: "var(--bg-primary)",
-            border: "1px solid var(--border)",
-            color: "var(--text-primary)",
-            outline: "none",
-          }}
-        />
-
-        <div className="flex gap-3 mt-4">
-          <button
-            onClick={() => onConfirm(reason)}
-            disabled={loading}
-            className="flex-1 py-2 rounded-lg text-sm font-semibold transition-all"
-            style={{
-              background: isApprove ? "rgba(34,197,94,0.2)" : "rgba(239,68,68,0.15)",
-              color: isApprove ? "#4ade80" : "#f87171",
-              border: `1px solid ${isApprove ? "rgba(34,197,94,0.4)" : "rgba(239,68,68,0.3)"}`,
-              opacity: loading ? 0.6 : 1,
-            }}
-          >
-            {loading ? "Processing..." : isApprove ? "✓ Confirm Approval" : "✕ Confirm Rejection"}
-          </button>
-          <button
-            onClick={onCancel}
-            disabled={loading}
-            className="px-4 py-2 rounded-lg text-sm transition-all"
-            style={{ color: "var(--text-muted)", border: "1px solid var(--border)" }}
-          >
-            Cancel
-          </button>
-        </div>
-      </div>
-    </div>
-  );
+interface RevertResult {
+  success: boolean;
+  message: string;
+  sha?: string | null;
+  revert_executed?: boolean;
 }
 
-// ── Recommendation Card ────────────────────────────────────────
-
-function RecommendationCard({
-  item,
-  onApprove,
-  onReject,
-  loading,
-}: {
-  item: PendingItem;
-  onApprove: () => void;
-  onReject: () => void;
-  loading: boolean;
-}) {
-  const [expanded, setExpanded] = useState(false);
-  const { recommendation: rec, incident } = item;
-
-  return (
-    <div className="glass-card p-6 animate-fade-in">
-      {/* Header row */}
-      <div className="flex items-start justify-between mb-4">
-        <div className="flex items-center gap-3 flex-wrap">
-          <RiskBadge level={rec.risk_level} />
-          {incident && (
-            <span
-              className="text-xs font-mono px-2 py-0.5 rounded"
-              style={{
-                background: "rgba(59,130,246,0.1)",
-                color: "var(--accent-blue)",
-              }}
-            >
-              {incident.service}
-            </span>
-          )}
-        </div>
-        <button
-          onClick={() => setExpanded((v) => !v)}
-          className="text-xs flex items-center gap-1 transition-colors"
-          style={{ color: "var(--text-muted)" }}
-        >
-          {expanded ? (
-            <>
-              Less <ChevronUp className="w-3.5 h-3.5" />
-            </>
-          ) : (
-            <>
-              Details <ChevronDown className="w-3.5 h-3.5" />
-            </>
-          )}
-        </button>
-      </div>
-
-      {/* Incident context */}
-      {incident && (
-        <p className="text-xs mb-2" style={{ color: "var(--text-muted)" }}>
-          Incident:{" "}
-          <a
-            href={`/investigation/${incident.id}`}
-            className="hover:underline"
-            style={{ color: "var(--accent-blue)" }}
-          >
-            {incident.title}
-          </a>
-        </p>
-      )}
-
-      {/* Action */}
-      <h3 className="font-semibold mb-2" style={{ color: "var(--text-primary)" }}>
-        {rec.action}
-      </h3>
-      <p className="text-sm" style={{ color: "var(--text-secondary)" }}>
-        {rec.reason}
-      </p>
-
-      {/* Expanded details */}
-      {expanded && (
-        <div className="mt-4 space-y-2 pt-4" style={{ borderTop: "1px solid var(--border)" }}>
-          {rec.expected_outcome && (
-            <div>
-              <span className="text-xs font-semibold uppercase tracking-wider" style={{ color: "var(--text-muted)" }}>
-                Expected Outcome
-              </span>
-              <p className="text-sm mt-1" style={{ color: "var(--text-secondary)" }}>
-                {rec.expected_outcome}
-              </p>
-            </div>
-          )}
-          {rec.potential_impact && (
-            <div>
-              <span className="text-xs font-semibold uppercase tracking-wider" style={{ color: "var(--accent-yellow)" }}>
-                Potential Impact
-              </span>
-              <p className="text-sm mt-1" style={{ color: "var(--text-secondary)" }}>
-                {rec.potential_impact}
-              </p>
-            </div>
-          )}
-          {rec.rollback_strategy && (
-            <div>
-              <span className="text-xs font-semibold uppercase tracking-wider" style={{ color: "var(--text-muted)" }}>
-                Rollback Strategy
-              </span>
-              <p className="text-sm font-mono mt-1" style={{ color: "var(--text-secondary)" }}>
-                {rec.rollback_strategy}
-              </p>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* Action buttons */}
-      <div className="flex gap-3 mt-5 pt-4" style={{ borderTop: "1px solid var(--border)" }}>
-        <button
-          onClick={onApprove}
-          disabled={loading}
-          id={`approve-${rec.id}`}
-          className="flex-1 py-2.5 rounded-lg text-sm font-semibold transition-all flex items-center justify-center gap-2"
-          style={{
-            background: "rgba(34,197,94,0.15)",
-            color: "#4ade80",
-            border: "1px solid rgba(34,197,94,0.4)",
-            opacity: loading ? 0.6 : 1,
-          }}
-        >
-          <CheckCircle2 className="w-4 h-4" />
-          {loading ? "Processing..." : "Approve"}
-        </button>
-        <button
-          onClick={onReject}
-          disabled={loading}
-          id={`reject-${rec.id}`}
-          className="flex-1 py-2.5 rounded-lg text-sm font-semibold transition-all flex items-center justify-center gap-2"
-          style={{
-            background: "rgba(239,68,68,0.1)",
-            color: "#f87171",
-            border: "1px solid rgba(239,68,68,0.3)",
-            opacity: loading ? 0.6 : 1,
-          }}
-        >
-          <XCircle className="w-4 h-4" />
-          Reject
-        </button>
-      </div>
-    </div>
-  );
-}
-
-// ── Page ───────────────────────────────────────────────────────
+const RISK_ORDER: Record<string, number> = { HIGH: 0, MEDIUM: 1, LOW: 2 };
 
 export default function ApprovalsPage() {
-  const router = useRouter();
-  const { user, isLoading, requireAuth, hasRole } = useAuth();
-
+  const { hasRole, user } = useAuth();
   const [items, setItems] = useState<PendingItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [modal, setModal] = useState<{
-    rec: Recommendation;
-    action: "approve" | "reject";
-  } | null>(null);
+  const [error, setError] = useState("");
+  const [modal, setModal] = useState<{ item: PendingItem; action: "approve" | "reject" } | null>(null);
+  const [reason, setReason] = useState("");
   const [acting, setActing] = useState(false);
+  // Result banner after approval
+  const [revertResult, setRevertResult] = useState<RevertResult | null>(null);
 
-  useEffect(() => {
-    requireAuth();
-  }, [requireAuth]);
-
-  async function loadPending() {
+  const load = useCallback(async () => {
     try {
-      // Load all incidents, then collect pending recommendations
-      const incidents: Incident[] = await api.getIncidents();
-      const all: PendingItem[] = [];
-
-      await Promise.all(
-        incidents.map(async (incident) => {
-          const recs: Recommendation[] = await api.getRecommendations(incident.id);
-          for (const rec of recs) {
-            if (rec.status === "PENDING" && rec.risk_level !== "LOW") {
-              all.push({ recommendation: rec, incident });
-            }
-          }
-        })
+      const incidents = await api.getIncidents();
+      const lists = await Promise.all(
+        incidents.map(async (incident) =>
+          (await api.getRecommendations(incident.id))
+            .filter((r) => r.status === "PENDING" && r.risk_level !== "LOW")
+            .map((recommendation) => ({ recommendation, incident })),
+        ),
       );
-
-      // Sort: HIGH risk first, then MEDIUM
-      all.sort((a, b) => {
-        const order = { HIGH: 0, MEDIUM: 1, LOW: 2 };
-        return (
-          (order[a.recommendation.risk_level as keyof typeof order] ?? 2) -
-          (order[b.recommendation.risk_level as keyof typeof order] ?? 2)
-        );
-      });
-
-      setItems(all);
+      setItems(lists.flat().sort((a, b) =>
+        (RISK_ORDER[a.recommendation.risk_level] ?? 9) - (RISK_ORDER[b.recommendation.risk_level] ?? 9)));
+      setError("");
     } catch (e: any) {
-      console.error("Failed to load pending approvals:", e.message);
+      setError(e.message);
     } finally {
       setLoading(false);
       setRefreshing(false);
     }
-  }
+  }, []);
 
-  useEffect(() => {
-    if (!isLoading) loadPending();
-  }, [isLoading]);
+  useEffect(() => { load(); }, [load]);
 
-  function refresh() {
-    setRefreshing(true);
-    loadPending();
-  }
-
-  async function handleDecision(reason: string) {
+  async function decide() {
     if (!modal) return;
     setActing(true);
     try {
-      if (modal.action === "approve") {
-        await api.approve(modal.rec.id, reason);
+      const id = modal.item.recommendation.id;
+      if (modal.action === "reject") {
+        await api.reject(id, reason);
       } else {
-        await api.reject(modal.rec.id, reason);
+        const result = await api.approve(id, reason);
+        // Show revert result if the backend ran one
+        setRevertResult({
+          success: result.revert_success ?? true,
+          message: result.note ?? (result.revert_executed
+            ? `Revert run for commit ${result.revert_sha ?? ""}`
+            : "Approval recorded."),
+          sha: result.revert_sha,
+          revert_executed: result.revert_executed,
+        });
       }
+
       setModal(null);
-      await loadPending();
+      setReason("");
+      await load();
+    } catch (e: any) {
+      setError(e.message);
+      setModal(null);
     } finally {
       setActing(false);
     }
   }
 
-  if (isLoading || loading) {
-    return (
-      <div
-        className="flex items-center justify-center min-h-screen"
-        style={{ background: "var(--bg-primary)" }}
-      >
-        <div className="flex items-center gap-3">
-          <div className="w-6 h-6 border-2 border-blue-500 border-t-transparent rounded-full animate-spin" />
-          <span style={{ color: "var(--text-secondary)" }}>Loading approvals...</span>
-        </div>
-      </div>
-    );
-  }
-
-  // Role guard — non-SRE/ADMIN users see access denied
-  if (!hasRole("SRE", "ADMIN")) {
-    return (
-      <div style={{ background: "var(--bg-primary)", minHeight: "100vh" }}>
-        <Navbar />
-        <div className="max-w-2xl mx-auto px-6 py-20 text-center">
-          <AlertTriangle className="w-12 h-12 mx-auto mb-4" style={{ color: "var(--accent-yellow)" }} />
-          <h1 className="text-2xl font-bold mb-2" style={{ color: "var(--text-primary)" }}>
-            Access Denied
-          </h1>
-          <p style={{ color: "var(--text-secondary)" }}>
-            This page is restricted to <strong>SRE</strong> and <strong>ADMIN</strong> roles.
-            Contact your administrator to request access.
-          </p>
-        </div>
-      </div>
-    );
-  }
+  const canDecide = hasRole("SRE", "ADMIN");
 
   return (
-    <div style={{ background: "var(--bg-primary)", minHeight: "100vh" }}>
-      <Navbar />
+    <AppShell>
+      <PageHeader
+        title="Approvals"
+        description="Remediations the agent will not run on its own. Review the evidence, then approve or reject."
+        actions={
+          <Button icon={<RefreshCw className="h-4 w-4" />} loading={refreshing}
+            onClick={() => { setRefreshing(true); load(); }}>
+            Refresh
+          </Button>
+        }
+      />
 
-      {/* Header */}
-      <div
-        className="border-b"
-        style={{ borderColor: "var(--border)", background: "var(--bg-secondary)" }}
-      >
-        <div className="max-w-5xl mx-auto px-6 py-6">
-          <div className="flex items-center justify-between">
-            <div>
-              <div className="flex items-center gap-3 mb-1">
-                <Shield className="w-5 h-5 text-blue-400" />
-                <h1 className="text-xl font-bold" style={{ color: "var(--text-primary)" }}>
-                  Pending Approvals
-                </h1>
-                {items.length > 0 && (
-                  <span
-                    className="px-2 py-0.5 rounded-full text-xs font-bold"
-                    style={{
-                      background: "rgba(239,68,68,0.15)",
-                      color: "#f87171",
-                      border: "1px solid rgba(239,68,68,0.3)",
-                    }}
-                  >
-                    {items.length} pending
-                  </span>
-                )}
-              </div>
-              <p className="text-sm" style={{ color: "var(--text-secondary)" }}>
-                HIGH and MEDIUM risk recommendations require your review before execution
-              </p>
-            </div>
-            <button
-              onClick={refresh}
-              disabled={refreshing}
-              className="flex items-center gap-1.5 text-sm px-3 py-2 rounded-lg transition-all"
-              style={{
-                color: "var(--text-muted)",
-                border: "1px solid var(--border)",
-                opacity: refreshing ? 0.6 : 1,
-              }}
-            >
-              <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? "animate-spin" : ""}`} />
-              Refresh
-            </button>
-          </div>
+      {error && <ErrorBanner message={error} onRetry={load} />}
+
+      {user && !canDecide && (
+        <div className="card mb-4 p-3 text-sm text-fg-2">
+          You are signed in as {user.role}. Only SRE and Admin users can approve or reject remediations.
         </div>
-      </div>
+      )}
 
-      {/* Content */}
-      <div className="max-w-5xl mx-auto px-6 py-8">
-        {items.length === 0 ? (
-          <div className="glass-card p-12 text-center">
-            <CheckCircle2
-              className="w-12 h-12 mx-auto mb-4"
-              style={{ color: "var(--accent-green)" }}
-            />
-            <h2 className="text-lg font-semibold mb-2" style={{ color: "var(--text-primary)" }}>
-              No pending approvals
-            </h2>
-            <p style={{ color: "var(--text-muted)" }}>
-              All recommendations have been reviewed. Check back after new investigations complete.
-            </p>
+      {/* Revert result banner */}
+      {revertResult && (
+        <div
+          className={`card mb-4 flex items-start gap-3 p-4 ${
+            revertResult.success ? "tint-success" : "tint-warning"
+          }`}
+        >
+          {revertResult.success ? (
+            <GitMerge className="mt-0.5 h-5 w-5 shrink-0 text-success" />
+          ) : (
+            <XCircle className="mt-0.5 h-5 w-5 shrink-0 text-warning" />
+          )}
+          <div className="flex-1 text-sm">
+            <div className="font-semibold text-fg">
+              {revertResult.revert_executed ? "Git revert run" : "Approval recorded"}
+            </div>
+            <div className="mt-0.5 text-fg-2">{revertResult.message}</div>
+            {revertResult.sha && (
+              <div className="mt-1 font-mono text-xs text-fg-3">SHA: {revertResult.sha}</div>
+            )}
           </div>
-        ) : (
-          <div className="space-y-4">
-            {items.map((item) => (
-              <RecommendationCard
-                key={item.recommendation.id}
-                item={item}
-                loading={acting}
-                onApprove={() =>
-                  setModal({ rec: item.recommendation, action: "approve" })
-                }
-                onReject={() =>
-                  setModal({ rec: item.recommendation, action: "reject" })
-                }
-              />
-            ))}
+          <button
+            onClick={() => setRevertResult(null)}
+            className="text-fg-3 hover:text-fg"
+            aria-label="Dismiss"
+          >
+            ×
+          </button>
+        </div>
+      )}
+
+      {loading ? (
+        <SkeletonRows rows={3} />
+      ) : items.length === 0 ? (
+        <EmptyState icon={<CheckSquare className="h-6 w-6" />} title="Nothing waiting for approval"
+          description="Medium and high-risk recommendations from investigations will appear here." />
+      ) : (
+        <div className="space-y-3">
+          {items.map((item) => {
+            const r = item.recommendation;
+            const hasGitRevert = r.rollback_strategy?.includes("git revert");
+            return (
+              <div key={r.id} className="card p-4 sm:p-5">
+                <div className="flex flex-col gap-4 lg:flex-row lg:items-start">
+                  <div className="min-w-0 flex-1">
+                    <div className="mb-2 flex flex-wrap items-center gap-2">
+                      <RiskBadge level={r.risk_level} />
+                      <SeverityBadge severity={item.incident.severity} />
+                      {hasGitRevert && (
+                        <span className="inline-flex items-center gap-1 rounded-full tint-accent px-2 py-0.5 text-xs font-medium text-accent">
+                          <GitMerge className="h-3 w-3" /> Includes a git revert
+                        </span>
+                      )}
+                      <Link href={`/investigation/${item.incident.id}`} className="inline-flex min-h-[32px] w-full items-center text-xs text-fg-3 underline-offset-2 hover:text-fg hover:underline sm:w-auto">
+                        {item.incident.title}
+                      </Link>
+                    </div>
+                    <h3 className="text-base font-medium text-fg">{r.action}</h3>
+                    <p className="mt-1 text-sm text-fg-2">{r.reason}</p>
+                    <dl className="mt-3 grid gap-3 text-sm sm:grid-cols-2 lg:grid-cols-3">
+                      {[["Expected outcome", r.expected_outcome], ["Impact", r.potential_impact], ["Rollback", r.rollback_strategy]]
+                        .filter(([, v]) => v)
+                        .map(([k, v]) => (
+                          <div key={k}><dt className="text-xs text-fg-3">{k}</dt><dd className="mt-0.5 text-fg-2">{v}</dd></div>
+                        ))}
+                    </dl>
+                    {hasGitRevert && canDecide && (
+                      <p className="mt-2 text-xs text-accent">
+                        The revert is simulated unless real reverts are enabled on the server.
+                      </p>
+                    )}
+                  </div>
+                  {canDecide && (
+                    <div className="flex shrink-0 gap-2 border-t pt-4 lg:border-0 lg:pt-0" style={{ borderColor: "var(--border)" }}>
+                      <Button variant="success" className="flex-1 lg:flex-none" onClick={() => setModal({ item, action: "approve" })}>Approve</Button>
+                      <Button variant="danger" className="flex-1 lg:flex-none" onClick={() => setModal({ item, action: "reject" })}>Reject</Button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      <Modal
+        open={!!modal}
+        onClose={() => !acting && setModal(null)}
+        title={modal?.action === "approve" ? "Approve remediation" : "Reject remediation"}
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setModal(null)} disabled={acting}>Cancel</Button>
+            <Button variant={modal?.action === "approve" ? "primary" : "danger"} loading={acting} onClick={decide}>
+              {modal?.action === "approve" ? "Approve" : "Reject"}
+            </Button>
+          </>
+        }
+      >
+        <p className="mb-2 text-sm font-medium text-fg">{modal?.item.recommendation.action}</p>
+        {modal?.action === "approve" && modal?.item.recommendation.rollback_strategy?.includes("git revert") && (
+          <div className="mb-4 rounded-md border tint-accent p-3 text-xs text-accent">
+            <div className="font-semibold">Git revert</div>
+            <div className="mt-0.5 text-accent">
+              Approving records your decision. The repository changes only if real reverts are enabled on the server.
+            </div>
           </div>
         )}
-      </div>
-
-      {/* Modal */}
-      {modal && (
-        <ActionModal
-          rec={modal.rec}
-          action={modal.action}
-          loading={acting}
-          onConfirm={handleDecision}
-          onCancel={() => setModal(null)}
-        />
-      )}
-    </div>
+        <label className="label" htmlFor="reason">Reason (recorded in the audit trail)</label>
+        <textarea id="reason" className="input" rows={3} value={reason} onChange={(e) => setReason(e.target.value)}
+          placeholder={modal?.action === "approve" ? "Verified the diff; rollback plan is safe." : "Why this should not run."} />
+      </Modal>
+    </AppShell>
   );
 }

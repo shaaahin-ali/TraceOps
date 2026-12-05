@@ -3,133 +3,75 @@
 /**
  * Badge Components
  * =================
- * Shared badge/pill components used across investigation pages.
- * Extracted from investigation page to eliminate duplication.
+ * Status, severity, hypothesis, risk and recommendation pills.
+ * Colour is semantic only: red = danger, amber = attention, green = good,
+ * blue = in progress, grey = neutral.
  */
 
-import type {
-  IncidentSeverity,
-  IncidentStatus,
-  HypothesisStatus,
-  RiskLevel,
-  RecommendationStatus,
-} from "@/types";
+import clsx from "clsx";
 
-// ── Status Badge ──────────────────────────────────────────────
+type Tone = "neutral" | "accent" | "success" | "warning" | "orange" | "danger";
 
-interface StatusBadgeProps {
-  status: IncidentStatus | string;
+function Pill({ tone, children, dot = false }: { tone: Tone; children: React.ReactNode; dot?: boolean }) {
+  return (
+    <span className={clsx("badge", `badge-${tone}`)}>
+      {dot && <span className="dot" aria-hidden />}
+      {children}
+    </span>
+  );
 }
 
-export function StatusBadge({ status }: StatusBadgeProps) {
-  const s = status.toLowerCase();
-  const cls =
-    s.includes("investigat")
-      ? "badge-investigating"
-      : status === "RESOLVED"
-      ? "badge-resolved"
-      : status === "OPEN"
-      ? "badge-open"
-      : "badge-investigating";
-  return <span className={`badge ${cls}`}>{status}</span>;
+const title = (s: string) => s.replace(/_/g, " ").toLowerCase().replace(/^\w/, (c) => c.toUpperCase());
+
+export function StatusBadge({ status }: { status: string }) {
+  const tone: Tone =
+    status === "INVESTIGATING" ? "accent"
+    : status === "RESOLVED" || status === "CLOSED" ? "success"
+    : "warning";
+  return <Pill tone={tone} dot>{title(status)}</Pill>;
 }
 
-// ── Severity Badge ────────────────────────────────────────────
-
-interface SeverityBadgeProps {
-  severity: IncidentSeverity | string;
+export function SeverityBadge({ severity }: { severity: string }) {
+  const tone: Tone =
+    severity === "CRITICAL" ? "danger"
+    : severity === "HIGH" ? "orange"
+    : severity === "MEDIUM" ? "warning"
+    : "neutral";
+  return <Pill tone={tone}>{severity}</Pill>;
 }
 
-export function SeverityBadge({ severity }: SeverityBadgeProps) {
-  const cls =
-    severity === "CRITICAL"
-      ? "badge-critical"
-      : severity === "HIGH"
-      ? "badge-high"
-      : severity === "MEDIUM"
-      ? "badge-medium"
-      : "badge-low";
-  return <span className={`badge ${cls}`}>{severity}</span>;
-}
-
-// ── Hypothesis Badge ──────────────────────────────────────────
-
-interface HypothesisBadgeProps {
-  status: HypothesisStatus | string;
-}
-
-export function HypothesisBadge({ status }: HypothesisBadgeProps) {
+export function HypothesisBadge({ status }: { status: string }) {
   if (!status) return null;
-  const cls =
-    status === "SUPPORTED"
-      ? "badge-supported"
-      : status === "PARTIALLY_SUPPORTED"
-      ? "badge-partial"
-      : "badge-unsupported";
-  return (
-    <span className={`badge ${cls}`}>
-      {status.replace(/_/g, " ")}
-    </span>
-  );
+  const tone: Tone =
+    status === "SUPPORTED" ? "success"
+    : status === "PARTIALLY_SUPPORTED" ? "warning"
+    : status === "PENDING" || status === "TESTING" ? "neutral"
+    : "danger";
+  return <Pill tone={tone}>{title(status)}</Pill>;
 }
 
-// ── Risk Badge ────────────────────────────────────────────────
-
-interface RiskBadgeProps {
-  level: RiskLevel | string;
+export function RiskBadge({ level }: { level: string }) {
+  const tone: Tone = level === "HIGH" ? "danger" : level === "MEDIUM" ? "warning" : "success";
+  return <Pill tone={tone}>{title(level)} risk</Pill>;
 }
 
-export function RiskBadge({ level }: RiskBadgeProps) {
-  const cls =
-    level === "HIGH"
-      ? "badge-critical"
-      : level === "MEDIUM"
-      ? "badge-medium"
-      : "badge-low";
-  return <span className={`badge ${cls}`}>{level} RISK</span>;
+export function RecStatusBadge({ status }: { status: string }) {
+  const tone: Tone =
+    status === "APPROVED" ? "success"
+    : status === "REJECTED" ? "danger"
+    : status === "SIMULATED" ? "neutral"
+    : "accent";
+  return <Pill tone={tone}>{title(status)}</Pill>;
 }
 
-// ── Recommendation Status Badge ───────────────────────────────
-
-interface RecStatusBadgeProps {
-  status: RecommendationStatus | string;
+export function LevelBadge({ level }: { level: string }) {
+  const tone: Tone =
+    ["ERROR", "CRITICAL", "FATAL"].includes(level) ? "danger"
+    : level === "WARN" ? "warning"
+    : "neutral";
+  return <Pill tone={tone}>{level}</Pill>;
 }
 
-export function RecStatusBadge({ status }: RecStatusBadgeProps) {
-  const styles: Record<string, { bg: string; color: string; border: string }> =
-    {
-      APPROVED: {
-        bg: "rgba(34,197,94,0.15)",
-        color: "#4ade80",
-        border: "rgba(34,197,94,0.3)",
-      },
-      REJECTED: {
-        bg: "rgba(239,68,68,0.15)",
-        color: "#f87171",
-        border: "rgba(239,68,68,0.3)",
-      },
-      PENDING: {
-        bg: "rgba(59,130,246,0.15)",
-        color: "#60a5fa",
-        border: "rgba(59,130,246,0.3)",
-      },
-      SIMULATED: {
-        bg: "rgba(168,85,247,0.15)",
-        color: "#c084fc",
-        border: "rgba(168,85,247,0.3)",
-      },
-    };
-  const s = styles[status] ?? styles.PENDING;
-  return (
-    <span
-      className="badge"
-      style={{
-        background: s.bg,
-        color: s.color,
-        border: `1px solid ${s.border}`,
-      }}
-    >
-      {status}
-    </span>
-  );
+export function SourceBadge({ source }: { source: string }) {
+  return <Pill tone="neutral">{title(source)}</Pill>;
 }

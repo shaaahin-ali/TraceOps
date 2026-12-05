@@ -25,7 +25,7 @@ import pytest_asyncio
 
 try:
     import httpx
-    from httpx import AsyncClient
+    from httpx import AsyncClient, ASGITransport
     HTTPX_AVAILABLE = True
 except ImportError:
     HTTPX_AVAILABLE = False
@@ -83,11 +83,30 @@ async def incidents_client():
     """Async test client with only the incidents router mounted."""
     from fastapi import FastAPI
     from app.api import incidents as incidents_router
+    from app.core.database import get_db
+    from app.security.dependencies import get_current_user
 
     app = FastAPI()
+
+    async def override_get_db():
+        val = getattr(incidents_router, "get_db", None)
+        if val is not None and val is not get_db:
+            session = val.return_value if isinstance(val, (MagicMock, AsyncMock)) else val
+            yield session
+        else:
+            yield AsyncMock()
+
+    async def override_get_current_user():
+        val = getattr(incidents_router, "get_current_user", None)
+        if val is not None and val is not get_current_user:
+            return val.return_value if isinstance(val, (MagicMock, AsyncMock)) else val
+        return _make_mock_user()
+
+    app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_current_user] = override_get_current_user
     app.include_router(incidents_router.router, prefix="/api/incidents", tags=["incidents"])
 
-    async with AsyncClient(app=app, base_url="http://test") as ac:
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
         yield ac
 
 

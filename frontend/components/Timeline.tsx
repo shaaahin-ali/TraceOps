@@ -3,22 +3,11 @@
 /**
  * Timeline Component
  * ====================
- * Renders the ordered list of investigation events with icons,
- * timestamps, and an animated "active" indicator for live investigations.
- *
- * Extracted from the investigation page for reuse.
+ * Ordered investigation events with a live "agent working" row while active.
  */
 
 import {
-  Clock,
-  CheckCircle2,
-  AlertTriangle,
-  Database,
-  FileText,
-  BarChart2,
-  Search,
-  Shield,
-  Zap,
+  Clock, CheckCircle2, AlertTriangle, Database, FileText, BarChart2, Search, Shield, Zap,
 } from "lucide-react";
 import type { InvestigationEvent, InvestigationEventType } from "@/types";
 
@@ -41,6 +30,8 @@ const EVENT_ICONS: Partial<Record<InvestigationEventType, React.ElementType>> = 
   INVESTIGATION_FAILED: AlertTriangle,
 };
 
+const label = (t: string) => t.replace(/_/g, " ").toLowerCase().replace(/^\w/, (c) => c.toUpperCase());
+
 interface TimelineProps {
   events: InvestigationEvent[];
   isInvestigating: boolean;
@@ -49,79 +40,58 @@ interface TimelineProps {
 export function Timeline({ events, isInvestigating }: TimelineProps) {
   if (events.length === 0) {
     return (
-      <div className="glass-card p-6 text-center" style={{ color: "var(--text-muted)" }}>
-        {isInvestigating ? "Waiting for first event..." : "No events yet"}
+      <div className="card p-6 text-center text-sm text-fg-3">
+        {isInvestigating ? "Waiting for the first agent event…" : "No events recorded yet."}
       </div>
     );
   }
 
   return (
-    <div className="space-y-4">
+    <ol className="relative">
       {events.map((event, i) => {
         const Icon = EVENT_ICONS[event.event_type as InvestigationEventType] ?? Clock;
-        const isLast = i === events.length - 1;
-        const isDotActive = isInvestigating && isLast;
+        const failed = !event.success || event.event_type === "INVESTIGATION_FAILED";
+        const attention = event.event_type === "HUMAN_APPROVAL_REQUIRED";
+        const color = failed ? "var(--danger)" : attention ? "var(--warning)" : "var(--accent)";
+        const isLast = i === events.length - 1 && !isInvestigating;
 
         return (
-          <div key={event.id} className="timeline-item animate-fade-in">
-            <div className={`timeline-dot ${isDotActive ? "active" : "completed"}`}>
-              <Icon className="w-2.5 h-2.5 text-white" />
-            </div>
-            <div className="glass-card p-4 ml-2">
-              <div className="flex items-center justify-between mb-1">
-                <span
-                  className="text-xs font-mono font-medium"
-                  style={{ color: "var(--accent-blue)" }}
-                >
-                  {event.event_type}
-                </span>
-                <span className="text-xs" style={{ color: "var(--text-muted)" }}>
+          <li key={event.id} className="relative flex gap-4 pb-5 animate-fade-up" style={{ animationDelay: `${Math.min(i, 8) * 30}ms` }}>
+            {!isLast && (
+              <span className="absolute left-[13px] top-7 bottom-0 w-px" style={{ background: "var(--border)" }} aria-hidden />
+            )}
+            <span
+              className="relative z-10 flex h-7 w-7 shrink-0 items-center justify-center rounded-sm border"
+              style={{ background: "var(--surface)", borderColor: "var(--border-strong)", color }}
+            >
+              <Icon className="h-3.5 w-3.5" />
+            </span>
+            <div className="min-w-0 flex-1 pt-0.5">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                <span className="text-sm font-medium text-fg">{label(event.event_type)}</span>
+                {event.tool_name && <span className="code rounded-sm px-1.5 py-0.5 text-fg-2" style={{ background: "var(--surface-3)" }}>{event.tool_name}</span>}
+                {failed && <span className="badge badge-danger">Failed</span>}
+                <time className="ml-auto text-xs tabular-nums text-fg-3">
                   {new Date(event.timestamp).toLocaleTimeString()}
-                </span>
+                </time>
               </div>
-              {event.summary && (
-                <p className="text-sm" style={{ color: "var(--text-secondary)" }}>
-                  {event.summary}
-                </p>
-              )}
-              {event.tool_name && (
-                <span
-                  className="text-xs font-mono mt-1 inline-block px-2 py-0.5 rounded"
-                  style={{
-                    background: "rgba(59,130,246,0.1)",
-                    color: "var(--accent-blue)",
-                  }}
-                >
-                  {event.tool_name}
-                </span>
-              )}
-              {!event.success && (
-                <span
-                  className="text-xs font-mono mt-1 inline-block px-2 py-0.5 rounded ml-1"
-                  style={{
-                    background: "rgba(239,68,68,0.1)",
-                    color: "#f87171",
-                  }}
-                >
-                  FAILED
-                </span>
-              )}
+              {event.summary && <p className="mt-1 text-sm text-fg-2">{event.summary}</p>}
             </div>
-          </div>
+          </li>
         );
       })}
 
-      {/* Animated "working" indicator while investigating */}
       {isInvestigating && (
-        <div className="timeline-item">
-          <div className="timeline-dot active">
-            <div className="w-2 h-2 bg-blue-400 rounded-full animate-pulse" />
-          </div>
-          <div className="p-4 ml-2 text-sm" style={{ color: "var(--text-muted)" }}>
-            <span className="cursor-blink">Agent working</span>
-          </div>
-        </div>
+        <li className="relative flex gap-4">
+          <span
+            className="pulse-ring relative z-10 flex h-7 w-7 shrink-0 items-center justify-center rounded-sm border"
+            style={{ background: "var(--accent-soft)", borderColor: "var(--accent)" }}
+          >
+            <span className="spinner" style={{ color: "var(--accent)", width: 10, height: 10 }} />
+          </span>
+          <div className="pt-1 text-sm text-fg-2">Agent is collecting and testing evidence…</div>
+        </li>
       )}
-    </div>
+    </ol>
   );
 }

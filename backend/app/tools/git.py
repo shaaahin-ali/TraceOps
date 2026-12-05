@@ -9,38 +9,37 @@ GitPython uses subprocess internally with argument arrays.
 User input (commit SHA, file path) is validated before use.
 Path traversal is prevented by resolving against the repo root.
 
-🎓 WHY LOCAL GIT?
-For MVP, we clone/use the local payment-api repository.
-The tool interface is identical to what a GitHub API version would look like.
-If you add GitHub token support later, only this file changes.
+🎓 WHICH REPOSITORY?
+Each service can have its own tracked repository (see app/services/repositories.py).
+Remote repos are mirror-cloned locally, so every tool here is plain local Git —
+fast, free, and no API rate limits. Unregistered services use the incident lab.
 """
 
 import re
 from pathlib import Path
 from typing import Any
 
-from git import Repo, InvalidGitRepositoryError, BadName
+from git import Repo, InvalidGitRepositoryError, NoSuchPathError, BadName
 from langchain_core.tools import tool
 
-from app.core.config import get_settings
-
-settings = get_settings()
-
-# Validate repo path is within allowed location
-_REPO_PATH = Path(settings.incident_lab_repo_path).resolve()
+from app.services.repositories import resolve_repo_path
 
 # SHA validation regex — only hex characters, 4-40 chars
 _SHA_PATTERN = re.compile(r"^[0-9a-f]{4,40}$")
 
 
-def _get_repo() -> Repo:
-    """Get the Git repository. Raises if not found."""
+def _get_repo(service: str = "") -> Repo:
+    """
+    Get the Git repository tracked for a service.
+    Unregistered services fall back to the bundled incident-lab repo.
+    """
+    path = resolve_repo_path(service)
     try:
-        return Repo(_REPO_PATH)
-    except InvalidGitRepositoryError:
+        return Repo(path)
+    except (InvalidGitRepositoryError, NoSuchPathError):
         raise RuntimeError(
-            f"No git repository at {_REPO_PATH}. "
-            "Run scripts/build_git_history.py first."
+            f"No git repository at {path}. Register one via POST /api/repositories "
+            "or run scripts/build_git_history.py for the incident lab."
         )
 
 
@@ -61,10 +60,10 @@ async def search_commits(
     limit: int = 20,
 ) -> dict[str, Any]:
     """
-    Search Git commits in the payment-api repository.
+    Search Git commits in the repository tracked for a service.
 
     Args:
-        service: Service name (used for filtering, currently 'payment-api')
+        service: Service name; selects which tracked repository to search
         since: ISO date string to filter commits after (e.g., '2026-09-05')
         until: ISO date string to filter commits before (e.g., '2026-09-07')
         keyword: Keyword to search in commit messages
@@ -74,7 +73,7 @@ async def search_commits(
         dict with 'commits' list containing SHA, message, author, timestamp, files
     """
     try:
-        repo = _get_repo()
+        repo = _get_repo(service)
         limit = min(limit, 50)
 
         commits = []
@@ -113,7 +112,7 @@ async def search_commits(
             "success": True,
             "commits": commits,
             "count": len(commits),
-            "repository": "payment-api",
+            "repository": service or "payment-api",
             "note": "Use get_commit_diff with a SHA to inspect specific code changes",
         }
 
@@ -127,7 +126,7 @@ async def search_commits(
 
 
 @tool
-async def get_commit_diff(commit_sha: str) -> dict[str, Any]:
+async def get_commit_diff(commit_sha: str, service: str = "") -> dict[str, Any]:
     """
     Get the full diff for a specific commit.
 
@@ -136,13 +135,14 @@ async def get_commit_diff(commit_sha: str) -> dict[str, Any]:
 
     Args:
         commit_sha: The commit SHA (short or full, 4-40 hex characters)
+        service: Service whose tracked repository holds the commit
 
     Returns:
         dict with commit details and full diff per file
     """
     try:
         commit_sha = _validate_sha(commit_sha)
-        repo = _get_repo()
+        repo = _get_repo(service)
 
         try:
             commit = repo.commit(commit_sha)
@@ -197,6 +197,7 @@ async def get_commit_diff(commit_sha: str) -> dict[str, Any]:
 async def search_files(
     file_path: str,
     commit_sha: str = "HEAD",
+    service: str = "",
 ) -> dict[str, Any]:
     """
     Read the contents of a file at a specific commit.
@@ -206,6 +207,7 @@ async def search_files(
     Args:
         file_path: Relative path within the repository (e.g., 'app/config.py')
         commit_sha: Commit SHA or branch name (default: 'HEAD')
+        service: Service whose tracked repository to read from
 
     Returns:
         dict with file content
@@ -216,7 +218,7 @@ async def search_files(
         if ".." in clean_path or clean_path.startswith("/"):
             return {"success": False, "error": "Invalid file path"}
 
-        repo = _get_repo()
+        repo = _get_repo(service)
 
         try:
             commit = repo.commit(commit_sha)

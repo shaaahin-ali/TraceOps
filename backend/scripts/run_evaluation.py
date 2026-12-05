@@ -30,7 +30,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from app.workflows.investigation_graph import investigation_graph
+from app.workflows.investigation_graph import run_investigation
 from app.workflows.state import InvestigationState, HypothesisValidationResult
 
 # ── Load ground truth (ONLY used for evaluation, never passed to agent) ──
@@ -217,7 +217,7 @@ async def run_evaluation():
 
         try:
             start = datetime.now(timezone.utc)
-            final_state = await investigation_graph.ainvoke(initial_state)
+            final_state = await run_investigation(initial_state)
             duration = (datetime.now(timezone.utc) - start).total_seconds()
 
             result = evaluate_single(final_state, gt, incident_def)

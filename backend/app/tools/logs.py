@@ -17,8 +17,11 @@ from langchain_core.tools import tool
 from sqlalchemy import select, and_, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.analysis.log_clustering import cluster_logs
 from app.core.database import AsyncSessionLocal
 from app.models import LogEntry
+
+_CLUSTER_SAMPLE = 5000
 
 
 @tool
@@ -42,7 +45,8 @@ async def search_logs(
         limit: Maximum log entries to return (default 50, max 200)
 
     Returns:
-        dict with 'logs' list and 'summary' statistics
+        dict with 'logs' list, 'summary' statistics and Drain 'clusters'
+        (deduplicated message templates with counts)
     """
     try:
         limit = min(limit, 200)
@@ -62,9 +66,16 @@ async def search_logs(
             if keyword:
                 query = query.where(LogEntry.message.ilike(f"%{keyword}%"))
 
-            query = query.order_by(LogEntry.timestamp.asc()).limit(limit)
-            result = await db.execute(query)
+            result = await db.execute(query.order_by(LogEntry.timestamp.asc()).limit(limit))
             logs = result.scalars().all()
+
+            # Cluster across the whole window, not just the returned sample:
+            # the first N lines are usually the healthy period before the incident
+            cluster_rows = (await db.execute(
+                query.with_only_columns(LogEntry.message, LogEntry.level, LogEntry.timestamp)
+                .order_by(LogEntry.timestamp.asc())
+                .limit(_CLUSTER_SAMPLE)
+            )).all()
 
             log_list = [
                 {
@@ -95,10 +106,18 @@ async def search_logs(
             if error_messages:
                 summary["notable_errors"] = error_messages[:5]
 
+            clustered = cluster_logs(
+                ({"message": m, "level": lvl, "timestamp": ts} for m, lvl, ts in cluster_rows),
+                max_clusters=15,
+            )
+            summary["lines_clustered"] = clustered["total_lines"]
+            summary["unique_patterns"] = clustered["cluster_count"]
+
             return {
                 "success": True,
                 "logs": log_list,
                 "summary": summary,
+                "clusters": clustered["clusters"],
             }
 
     except Exception as e:

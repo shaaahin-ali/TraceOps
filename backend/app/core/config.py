@@ -8,7 +8,7 @@ All sensitive values come from environment — never hardcoded.
 from functools import lru_cache
 from typing import Literal, Union
 
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -54,24 +54,54 @@ class Settings(BaseSettings):
     jwt_secret: str = "CHANGE_ME_in_production"
     jwt_algorithm: str = "HS256"
     jwt_expire_minutes: int = 60
+    # Built-in demo accounts (see app/security/demo_users.py). None = on outside production.
+    demo_auth_enabled: bool | None = None
+
+    @property
+    def demo_auth_active(self) -> bool:
+        if self.demo_auth_enabled is not None:
+            return self.demo_auth_enabled
+        return self.environment != "production"
+
+    @model_validator(mode="after")
+    def require_real_secret_in_production(self):
+        if self.environment == "production" and (
+            self.jwt_secret.startswith("CHANGE_ME") or len(self.jwt_secret) < 32
+        ):
+            raise ValueError("JWT_SECRET must be a random value of at least 32 characters in production")
+        return self
 
     # ── LLM ──────────────────────────────────────────────────
     llm_provider: Literal["gemini", "openai", "anthropic"] = "gemini"
     gemini_api_key: str = ""
     openai_api_key: str = ""
     anthropic_api_key: str = ""
-    llm_model: str = "gemini-2.5-flash"
+    llm_model: str = "gemini-3.5-flash"
     llm_temperature: float = 0.1
 
     # ── Embeddings ───────────────────────────────────────────
     embedding_provider: Literal["gemini", "openai"] = "gemini"
-    embedding_model: str = "text-embedding-004"
+    embedding_model: str = "gemini-embedding-001"
     embedding_dimension: int = 768
 
     # ── GitHub (optional) ────────────────────────────────────
     github_token: str = ""
     github_repo_owner: str = ""
     github_repo_name: str = "roottrace-incident-lab"
+    # HMAC secret configured on the GitHub webhook. Required in production.
+    github_webhook_secret: str = ""
+    # Start an investigation automatically when a webhook opens an incident
+    webhook_auto_investigate: bool = True
+    # Open an incident for every push (noisy) — by default pushes only sync the repo
+    webhook_incident_on_push: bool = False
+
+    # Approving a recommendation only simulates the revert unless this is true.
+    # When true it runs `git revert` and, with a token, pushes to the repository.
+    enable_real_revert: bool = False
+
+    # ── Tracked repositories ─────────────────────────────────
+    # Where mirrors of tracked Git repositories are cloned to
+    repos_dir: str = "./data/repos"
 
     # ── Incident Lab ─────────────────────────────────────────
     incident_lab_repo_path: str = "./incident-lab/payment-api"

@@ -72,16 +72,16 @@ async def search_knowledge_base(
             filter_params: dict = {}
 
             if service:
-                filter_conditions.append(
-                    "d.service = :service OR (d.service IS NULL)"
-                )
+                filter_conditions.append("(d.service = :service OR d.service IS NULL)")
                 filter_params["service"] = service
 
             if document_type:
                 filter_conditions.append("d.document_type = :doc_type")
                 filter_params["doc_type"] = document_type
 
-            where_clause = f"WHERE {' AND '.join(filter_conditions)}" if filter_conditions else ""
+            def where(*extra: str) -> str:
+                conditions = filter_conditions + list(extra)
+                return f"WHERE {' AND '.join(conditions)}" if conditions else ""
 
             # ── Semantic search via pgvector ───────────────────
             semantic_sql = text(f"""
@@ -95,8 +95,7 @@ async def search_knowledge_base(
                     1 - (dc.embedding <=> CAST(:embedding AS vector)) AS semantic_score
                 FROM document_chunks dc
                 JOIN documents d ON dc.document_id = d.id
-                {where_clause}
-                AND dc.embedding IS NOT NULL
+                {where("dc.embedding IS NOT NULL")}
                 ORDER BY dc.embedding <=> CAST(:embedding AS vector)
                 LIMIT :limit
             """)
@@ -108,29 +107,42 @@ async def search_knowledge_base(
             )
             semantic_rows = semantic_result.fetchall()
 
-            # ── Keyword search via pg_trgm ─────────────────────
-            keyword_sql = text(f"""
-                SELECT
-                    dc.id,
-                    dc.content,
-                    dc.chunk_metadata,
-                    d.name as document_name,
-                    d.document_type,
-                    d.service,
-                    similarity(dc.content, :query) AS keyword_score
-                FROM document_chunks dc
-                JOIN documents d ON dc.document_id = d.id
-                {where_clause}
-                WHERE similarity(dc.content, :query) > 0.1
-                ORDER BY keyword_score DESC
-                LIMIT :limit
-            """)
-
-            keyword_result = await db.execute(
-                keyword_sql,
-                {**filter_params, "query": query, "limit": 20}
-            )
-            keyword_rows = keyword_result.fetchall()
+            # ── Keyword search via pg_trgm (ILIKE fallback) ────
+            # pg_trgm is optional: some managed/embedded Postgres builds lack it
+            try:
+                async with db.begin_nested():
+                    keyword_result = await db.execute(text(f"""
+                        SELECT
+                            dc.id, dc.content, dc.chunk_metadata,
+                            d.name as document_name, d.document_type, d.service,
+                            similarity(dc.content, :query) AS keyword_score
+                        FROM document_chunks dc
+                        JOIN documents d ON dc.document_id = d.id
+                        {where("similarity(dc.content, :query) > 0.1")}
+                        ORDER BY keyword_score DESC
+                        LIMIT :limit
+                    """), {**filter_params, "query": query, "limit": 20})
+                    keyword_rows = keyword_result.fetchall()
+            except Exception:
+                terms = [t for t in query.split() if len(t) > 3][:5]
+                if terms:
+                    term_params = {f"t{i}": f"%{t}%" for i, t in enumerate(terms)}
+                    any_term = "(" + " OR ".join(f"dc.content ILIKE :t{i}" for i in range(len(terms))) + ")"
+                    hits = " + ".join(f"(CASE WHEN dc.content ILIKE :t{i} THEN 1 ELSE 0 END)" for i in range(len(terms)))
+                    keyword_result = await db.execute(text(f"""
+                        SELECT
+                            dc.id, dc.content, dc.chunk_metadata,
+                            d.name as document_name, d.document_type, d.service,
+                            ({hits})::float / {len(terms)} AS keyword_score
+                        FROM document_chunks dc
+                        JOIN documents d ON dc.document_id = d.id
+                        {where(any_term)}
+                        ORDER BY keyword_score DESC
+                        LIMIT :limit
+                    """), {**filter_params, **term_params, "limit": 20})
+                    keyword_rows = keyword_result.fetchall()
+                else:
+                    keyword_rows = []
 
             # ── Combine and deduplicate ────────────────────────
             seen_ids = set()
